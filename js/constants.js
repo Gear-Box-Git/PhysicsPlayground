@@ -50,7 +50,8 @@
 
     PLANK_LEN: 1.0, PLANK_DIAG_LEN: 1.3, PLANK_THICK: 0.36,
     PLANK_SNAP: 15,         // contact impulse (N*s) that snaps a fresh plank
-    PART_DETACH: 26,        // impulse that knocks any other part off
+    PART_DETACH: 16,        // impulse that knocks a glove or rocket off: no tougher than a plank
+    WHEEL_DETACH: 26,       // wheels hold on longer
     HURT_FRACTION: 0.45,    // hits above this fraction of the limit leave damage
     HIT_SPREAD: 0.45,       // share of a hit felt by neighbouring parts
 
@@ -58,6 +59,9 @@
     WHEEL_SPEED: 5.5,       // rad/s, slow and steady (about 2.6 m/s)
     WHEEL_TORQUE: 26,
     WHEEL_FRICTION: 1.3,
+    STUCK_SPEED: 0.35,      // a machine slower than this...
+    STUCK_TIME: 1.5,        // ...for this long backs off...
+    BACKUP_TIME: 0.9,       // ...for this long, then rams again
 
     GLOVE_REACH: 1.7,       // how far the fist travels
     GLOVE_FORCE: 900,       // spring force while extending
@@ -73,8 +77,8 @@
     EGG_RX: 0.34, EGG_RY: 0.43,
     EGG_HIT_MIN: 1.6,       // impulses below this never hurt the egg
     EGG_DMG_PER_IMPULSE: 9, // damage % per N*s above the minimum
-    EGG_SEAT_MIN: 4,        // gentler rule for bumps against its own seat
-    EGG_STRAP_BREAK: 420,   // force that rips the egg out of its seat
+    EGG_SEAT_MIN: 1.0,      // same for jolts felt through the seat: hard rams rattle the egg
+    EGG_STRAP_BREAK: 420,   // seat force that rips the egg out (3.5 N*s in one step)
     EGG_HIT_COOLDOWN: 0.06
   };
 

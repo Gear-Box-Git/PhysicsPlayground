@@ -272,7 +272,7 @@
       card(ctx, x - w / 2, 834, w, 52, 26, k === 'KeyL' && G.lan ? C.green : '#fff', C.ink, 5);
       keyLine(ctx, ['@' + k, label], x, 860, 20);
     });
-    keyLine(ctx, ['@KeyM', PP.Audio && PP.Audio.muted ? 'Sound off' : 'Sound on'], 1468, 860, 19);
+    keyLine(ctx, ['@KeyM', PP.Audio && PP.Audio.muted ? 'Sound: off' : 'Sound: on'], 1468, 860, 19);
   }
 
   // ---------- build and rework ----------
@@ -382,7 +382,7 @@
     for (const p of bp) {
       const q = cellXY(o, p.c, p.r), bad = loose.has(p.c + ',' + p.r);
       ctx.save();
-      if (p === here && type !== p.type) ctx.globalAlpha = 0.3; // about to be replaced
+      if (p === here && type !== p.type && can.ok) ctx.globalAlpha = 0.3; // about to be replaced
       if (bad) ctx.translate(Math.sin(t * 24 + p.c) * 1.5, 0);
       partAt(ctx, q.x, q.y, S, f, p.type, p.rot, o);
       ctx.restore();
@@ -421,7 +421,7 @@
     // cursor with a ghost of the selected part
     const q = cellXY(o, cur.c, cur.r), g = 2 + Math.sin(t * 6) * 2;
     const removing = here && here.type === type;
-    if (!fixed && !removing) {
+    if (!fixed && !removing && (can.ok || !here)) {
       ctx.save(); ctx.globalAlpha = can.ok ? 0.65 : 0.3;
       partAt(ctx, q.x, q.y, S, f, type, P.rot % PP.PART_INFO[type].rots, o); ctx.restore();
     }
@@ -718,7 +718,7 @@
     text(ctx, 'PAUSED', W / 2, 345, 78, { color: C.yellow, stroke: C.ink, lw: 17 });
     if (G.net) pill(ctx, (G.net.by === G.net.me ? 'You' : 'Your rival') + ' paused the game', W / 2, 640, 24, '#fff', C.ink);
     keyLine(ctx, ['@KeyP', 'Keep playing'], W / 2, 430, 26);
-    keyLine(ctx, ['@KeyM', PP.Audio && PP.Audio.muted ? 'Sound on' : 'Sound off'], W / 2, 490, 26);
+    keyLine(ctx, ['@KeyM', PP.Audio && PP.Audio.muted ? 'Sound: off' : 'Sound: on'], W / 2, 490, 26);
     keyLine(ctx, ['@Escape', G.net ? 'Leave the match' : 'Quit to title'], W / 2, 550, 26);
   }
 

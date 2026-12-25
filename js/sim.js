@@ -20,7 +20,7 @@
     const world = new pl.World({ gravity: Vec2(0, P.GRAVITY), allowSleep: false });
     let nextId = 0, events = [], seed = 7;
     const rand = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
-    const machines = [], byOwner = {}, extras = [], pending = new Map(), quietPairs = new Map();
+    const machines = [], byOwner = {}, extras = [], pending = new Map(), quietPairs = new Map(), ghosts = new Set();
 
     const sim = {
       world, time: 0, drive: false, armed: false, eggs: {}, fired: {},
@@ -89,7 +89,7 @@
 
     function buildMachine(spec) {
       const { owner, facing } = spec;
-      const m = { owner, facing, frags: [], parts: [], dir: facing, grace: -1 };
+      const m = { owner, facing, frags: [], parts: [], dir: facing, grace: -1, stuck: 0, backUntil: -1 };
       const rows = spec.blueprint.map((p) => p.r).concat(GR.BASE.map((b) => b.r));
       const y0 = -Math.min(...rows) + 0.02;
       const part = (type, c, r, rot) => {
@@ -131,14 +131,18 @@
       for (const p of m.parts) {
         if (p === base) continue;
         if (ok.has(p.c + ',' + p.r)) put(main, p);
-        else put(newFrag(m, spec.x, y0, 0, false), p); // never attached: simply falls off
+        else {
+          const f = newFrag(m, spec.x, y0, 0, false); // never attached: simply falls off
+          put(f, p);
+          if (p.type === 'wheel') { freeWheel(f, p); dropFrag(f); }
+        }
       }
       for (const p of m.parts) if (p.type === 'wheel' && p.frag.attached) hangWheel(main, p);
 
       // The egg, strapped into its seat.
       const pos = BP.cellPos(GR.EGG.c, GR.EGG.r);
       const seat = Vec2(facing * pos.x, base.ly + BASE_HALF_H + P.EGG_RY);
-      const e = m.egg = { type: 'egg', owner, facing, m, seated: true, lastHurt: -1, id: -1 };
+      const e = m.egg = { type: 'egg', owner, facing, m, seated: true, lastHurt: -1, lastAmount: 0, id: -1 };
       const wp = main.body.getWorldPoint(seat);
       e.body = newBody(wp.x, wp.y, 0, true);
       const pts = [];
@@ -173,10 +177,24 @@
 
     world.on('pre-solve', (contact) => {
       const a = contact.getFixtureA().getUserData(), b = contact.getFixtureB().getUserData();
-      if (!a.m || a.m !== b.m) return;
-      const ra = rootOf(a), rb = rootOf(b);
-      if ((ra && ra === rb) || sim.time < a.m.grace) contact.setEnabled(false);
+      const m = a.m || a.kin;
+      if (!m || m !== (b.m || b.kin)) return;
+      if (ghosts.has(contact) || passesThrough(a, b, m)) {
+        ghosts.add(contact);
+        contact.setEnabled(false);
+      }
     });
+    world.on('end-contact', (contact) => ghosts.delete(contact));
+
+    /** Pieces of one machine that may overlap. Once they do, they stay ghosts to each other until they part:
+     *  turning solid while deep inside each other would fling the whole machine across the arena. */
+    function passesThrough(a, b, m) {
+      const ra = rootOf(a), rb = rootOf(b);
+      if (ra && ra === rb) return true;
+      if (sim.time >= m.grace) return false;
+      const egg = a.type === 'egg' ? a : b.type === 'egg' ? b : null;
+      return !egg || (egg === a ? rb : ra) !== m.base.frag; // a loose egg still lands on its own machine
+    }
 
     world.on('post-solve', (contact, imp) => {
       const j = Math.max(0, imp.normalImpulses[0] || 0) + Math.max(0, imp.normalImpulses[1] || 0);
@@ -205,8 +223,13 @@
     // -------------------------------------------------------------- damage
     function hurtEgg(e, amount, x, y) {
       const s = sim.eggs[e.owner];
-      if (!sim.armed || s.cracked || amount <= 0 || sim.time - e.lastHurt < P.EGG_HIT_COOLDOWN) return;
-      e.lastHurt = sim.time;
+      if (!sim.armed || s.cracked) return;
+      // One blow lasts several steps: only its peak counts, so a light touch never shields the egg from a big hit.
+      const same = sim.time - e.lastHurt < P.EGG_HIT_COOLDOWN, before = same ? e.lastAmount : 0;
+      if (amount - before < 0.5) return;
+      if (!same) e.lastHurt = sim.time;
+      e.lastAmount = amount;
+      amount -= before;
       amount = Math.min(amount, 100 - s.damage);
       s.damage += amount;
       if (!s.bestHit || amount > s.bestHit.amount) s.bestHit = { t: sim.time, amount, x, y };
@@ -232,7 +255,7 @@
       if (p.dead || p.type === 'base' || !sim.armed) return false;
       const loose = !p.frag || !p.frag.attached;
       if (loose && p.type !== 'plank') return false;     // already knocked off
-      const limit = (p.type === 'plank' ? P.PLANK_SNAP : P.PART_DETACH) * (1 - 0.5 * p.hurt);
+      const limit = (p.type === 'plank' ? P.PLANK_SNAP : p.type === 'wheel' ? P.WHEEL_DETACH : P.PART_DETACH) * (1 - 0.5 * p.hurt);
       if (j >= limit) return true;
       if (j > limit * P.HURT_FRACTION && sim.time - p.lastHurt > 0.08) {
         p.lastHurt = sim.time;
@@ -298,7 +321,7 @@
       const v = body.getLinearVelocityFromWorldPoint(at), w = body.getAngularVelocity();
       for (const side of [-1, 1]) {
         const c = body.getWorldPoint(Vec2(p.lx + ax.x * side * len / 4, p.ly + ax.y * side * len / 4));
-        const h = { id: nextId++, type: 'plankHalf', side, owner: p.owner, facing: p.facing, rot: p.rot, hurt: 1, loose: true, m: null, born: sim.time };
+        const h = { id: nextId++, type: 'plankHalf', side, owner: p.owner, facing: p.facing, rot: p.rot, hurt: 1, loose: true, m: null, kin: p.m };
         h.body = newBody(c.x, c.y, a);
         h.body.createFixture(pl.Box(len / 4 - 0.02, P.PLANK_THICK / 2, Vec2(0, 0), localAngle(p)), {
           density: P.MASS.plank / (len * P.PLANK_THICK), friction: P.FRICTION, restitution: 0.25, userData: h
@@ -337,11 +360,8 @@
         if (i === 0 && !(group.length === 1 && group[0].type === 'wheel')) return void (f.parts = group);
         const lone = group.length === 1 && group[0].type === 'wheel';
         for (const p of group) p.cutOff = false;
-        if (lone) { // a runaway wheel
-          const w = group[0];
-          if (w.joint) world.destroyJoint(w.joint);
-          w.joint = null;
-          w.frag = { m, body: w.body, parts: [w], attached: false };
+        if (lone) {
+          freeWheel(f, group[0]);
           if (i === 0) f.parts = [];
           return;
         }
@@ -366,10 +386,19 @@
         n.body.setLinearVelocity(Vec2(v.x - w * (c.y - c0.y) + (rand() - 0.5) * 3, v.y + w * (c.x - c0.x) + 1 + rand() * 2.5));
         n.body.setAngularVelocity(w + (rand() - 0.5) * 6);
       });
-      if (!f.parts.length) {
-        world.destroyBody(f.body);
-        m.frags.splice(m.frags.indexOf(f), 1);
-      }
+      if (!f.parts.length) dropFrag(f);
+    }
+
+    function dropFrag(f) {
+      world.destroyBody(f.body);
+      f.m.frags.splice(f.m.frags.indexOf(f), 1);
+    }
+
+    /** A runaway wheel is its own chunk: no joint, and no second body. */
+    function freeWheel(f, w) {
+      if (w.joint) world.destroyJoint(w.joint);
+      w.joint = null;
+      w.frag = { m: f.m, body: w.body, parts: [w], attached: false };
     }
 
     // -------------------------------------------------------------- motors, gloves, rockets
@@ -401,8 +430,20 @@
       return m.dir;
     }
 
+    /** Two machines leaning on each other would sit there all day: a stuck one backs off and rams again. */
+    function reversing(m) {
+      if (!sim.drive) { m.stuck = 0; return false; }
+      if (sim.time < m.backUntil) return true;
+      const slow = Math.abs(m.base.body.getLinearVelocity().x) < P.STUCK_SPEED;
+      m.stuck = slow ? m.stuck + P.DT : 0;
+      if (m.stuck < P.STUCK_TIME) return false;
+      m.stuck = 0;
+      m.backUntil = sim.time + P.BACKUP_TIME;
+      return true;
+    }
+
     function runParts(m) {
-      const dir = driveDirection(m);
+      const dir = driveDirection(m) * (reversing(m) ? -1 : 1);
       for (const p of m.parts) {
         if (p.type === 'wheel' && p.joint) p.joint.setMotorSpeed(sim.drive ? -dir * P.WHEEL_SPEED : 0);
         else if (p.type === 'glove') {

@@ -140,6 +140,41 @@ test('a flooding guest is cut off', async () => {
   assert.match(h.ended, /too much/);
 });
 
+test('a flooding host is cut off too, by count or by size', async () => {
+  for (const [text, times] of [['{"k":"e"}', 1600], ['{"k":"e","x":"' + 'y'.repeat(60000) + '"}', 30]]) {
+    const [a, b] = fakeLink(), g = listener();
+    Net.session(b, 'guest', g);
+    a.send('{"k":"ok"}');
+    for (let i = 0; i < times; i++) a.send(text);
+    await wait(5);
+    assert.match(g.ended, /too much/);
+  }
+});
+
+test('someone who connects and pings but never says hello is dropped', () => {
+  const clock = makeClock(), P = computer(clock), [a, b] = fakeLink(), h = listener();
+  P.Net.session(a, 'host', h);
+  for (let i = 0; i < 20; i++) { a.onmessage('{"k":"p","z":0}'); clock.pass(0.5); }
+  assert.match(h.ended, /No answer/);
+  assert.equal(h.started, 0);
+  assert.ok(b);
+});
+
+test('a lost packet does not make the rival look away, but a hidden tab does', () => {
+  const clock = makeClock(), P = computer(clock), [a, b] = fakeLink(), sent = [];
+  const guest = P.Net.session(b, 'guest', listener());
+  b.send = (s, lossy) => sent.push([JSON.parse(s), !!lossy]);
+  clock.pass(0.5);
+  assert.deepEqual(sent.map(([m, lossy]) => [m.k, m.z, lossy]), [['p', 0, false], ['p', undefined, true]]);
+  b.onmessage('{"k":"ok"}');
+  assert.equal(guest.away, false);
+  b.onmessage('{"k":"p","z":1}'); b.onmessage('{"k":"p"}');
+  assert.equal(guest.away, true, 'the spare ping says nothing about the tab');
+  b.onmessage('{"k":"p","z":0}');
+  assert.equal(guest.away, false);
+  assert.ok(a);
+});
+
 // ------------------------------------------------------------------ LAN server
 
 /** A browser's masked frame, by hand. */
@@ -162,6 +197,14 @@ test('websocket framing: split bytes, fragments, big frames, bad frames', () => 
   const huge = Buffer.alloc(14); huge[0] = 0x81; huge[1] = 0xff; huge.writeBigUInt64BE(BigInt(LIMITS.MESSAGE + 1), 2);
   assert.deepEqual(run([huge]), [1009]);
   assert.equal(encodeFrame('x'.repeat(70000)).length, 70010);
+});
+
+test('websocket framing: endless empty pieces are refused', () => {
+  let code = 0;
+  const feed = createParser({ text() {}, ping() {}, pong() {}, close: (c) => { code = c; } });
+  feed(masked('', 0x01));
+  for (let i = 0; i < LIMITS.FRAGMENTS + 5; i++) feed(masked('', 0x00));
+  assert.equal(code, 1009);
 });
 
 async function lan(t) {
@@ -209,15 +252,55 @@ test('LAN relay pairs the first two, keeps later pairs apart, and reports a leav
   c.close();
 });
 
-test('LAN relay refuses other web pages', async (t) => {
-  const port = await lan(t);
-  const s = net.connect(port, '127.0.0.1');
-  let got = '';
-  s.on('data', (d) => { got += d; });
-  s.write('GET /play HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: http://evil.example\r\n\r\n');
-  await eventually(() => got, 'answer');
-  assert.match(got, /^HTTP\/1.1 400/);
+/** A WebSocket request by hand. The socket never hangs up by itself. */
+function knock(port, host, origin) {
+  const s = net.connect({ port, host: '127.0.0.1', allowHalfOpen: true });
+  s.got = '';
+  s.on('data', (d) => { s.got += d.toString('latin1'); });
+  s.on('error', () => {});
+  s.write('GET /play HTTP/1.1\r\nHost: ' + host + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nOrigin: ' + origin + '\r\n\r\n');
+  return s;
+}
+
+test('LAN relay refuses other web pages, even ones posing as this computer', async (t) => {
+  const server = createServer();
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.stop());
+  const port = server.address().port, me = '127.0.0.1:' + port;
+  const answer = async (host, origin) => { const s = knock(port, host, origin); await eventually(() => s.got, 'answer'); return Number(s.got.slice(9, 12)); };
+  assert.equal(await answer(me, 'http://evil.example'), 400);
+  assert.equal(await answer(me, 'null'), 400);
+  assert.equal(await answer('evil.example:' + port, 'http://evil.example:' + port), 400, 'DNS rebinding');
+  let open = -1;
+  for (let i = 0; i < 100 && open !== 0; i++) { await wait(20); open = await new Promise((r) => server.getConnections((e, n) => r(n))); }
+  assert.equal(open, 0, 'refused callers are hung up on');
+  for (const name of ['192.168.1.5', 'localhost', 'my-pc.local', '[::1]']) assert.equal(await answer(name + ':' + port, 'http://' + name + ':' + port), 101, name);
+});
+
+test('LAN server does not follow links out of the game folder', async (t) => {
+  const root = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lan-'));
+  t.after(() => fs.rmSync(root, { recursive: true }));
+  fs.mkdirSync(path.join(root, 'js'));
+  fs.writeFileSync(path.join(root, 'secret'), 'secret');
+  fs.writeFileSync(path.join(root, 'js', 'ok.js'), 'ok');
+  try { fs.symlinkSync(path.join(root, 'secret'), path.join(root, 'js', 'x.js')); } catch (err) { t.skip('no links here'); return; }
+  const server = createServer(root);
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.stop());
+  assert.equal((await get(server.address().port, '/js/ok.js')).body, 'ok');
+  assert.equal((await get(server.address().port, '/js/x.js')).code, 404);
+});
+
+test('LAN server does not pile up answers for a browser that never reads', async (t) => {
+  const port = await lan(t), s = knock(port, '127.0.0.1:' + port, 'http://127.0.0.1:' + port);
+  await eventually(() => s.got.includes('!host'), 'joined');
+  s.pause();
+  const pings = Buffer.concat(new Array(8000).fill(masked('p'.repeat(125), 0x89)));
+  const before = process.memoryUsage().rss;
+  for (let i = 0; i < 100; i++) if (!s.write(pings)) await Promise.race([new Promise((r) => s.once('drain', r)), wait(200)]);
+  const grown = (process.memoryUsage().rss - before) / 1e6;
   s.destroy();
+  assert.ok(grown < 120, Math.round(grown) + ' MB');
 });
 
 // ------------------------------------------------------------------ a match between two copies of the game
@@ -226,9 +309,21 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
+/** Time that only moves when told to. Sessions ping and time out by it too. */
+function makeClock() {
+  let timers = [];
+  const clock = {
+    t: 100,
+    every(fn, ms) { const o = { fn, ms, at: clock.t + ms / 1000 }; timers.push(o); return o; },
+    stop(o) { timers = timers.filter((x) => x !== o); },
+    pass(dt) { clock.t += dt; for (const o of [...timers]) if (clock.t >= o.at) { o.at += o.ms / 1000; o.fn(); } }
+  };
+  return clock;
+}
+
 /** A separate copy of the game, as if on another computer. */
 function computer(clock) {
-  const box = vm.createContext({ performance, setInterval, clearInterval, setTimeout, clearTimeout, queueMicrotask, crypto, console });
+  const box = vm.createContext({ performance: { now: () => clock.t * 1000 }, setInterval: clock.every, clearInterval: clock.stop, setTimeout, clearTimeout, queueMicrotask, crypto, console });
   const load = (f) => vm.runInContext(fs.readFileSync(path.join(__dirname, '..', 'js', f), 'utf8'), box, { filename: f });
   ['constants.js', 'blueprint.js', 'net.js'].forEach(load);
   const P = box.PP;
@@ -257,12 +352,11 @@ function computer(clock) {
   P.createFX = () => ({ events: (l) => P.seen.fx.push(...l.map((e) => e.type)), update() {}, draw() {}, clear() {}, shake: { x: 0, y: 0, a: 0 } });
   P.Audio = { events() {}, ui: (n) => P.seen.ui.push(n), thrust() {}, toggleMute() {} };
   load('game.js');
-  P.Net.now = () => clock.t;
   return P;
 }
 
 test('online match: only your own machine, both-ready, pause, fire, rematch, leaving', async () => {
-  const clock = { t: 100 }, A = computer(clock), B = computer(clock);
+  const clock = makeClock(), A = computer(clock), B = computer(clock);
   const [la, lb] = fakeLink();
   const hook = (P) => ({ start: P.game.startOnline, message: P.game.onMessage, end: P.game.endWith });
   A.Net.session(la, 'host', hook(A));
@@ -270,7 +364,7 @@ test('online match: only your own machine, both-ready, pause, fire, rematch, lea
   await wait(5);
   const run = async (seconds) => {
     for (let i = 0; i < seconds * 60; i++) {
-      clock.t += 1 / 60;
+      clock.pass(1 / 60);
       A.game.advance(1 / 60); B.game.advance(1 / 60);
       await null; await null; await null;
     }
@@ -339,4 +433,43 @@ test('online match: only your own machine, both-ready, pause, fire, rematch, lea
   assert.equal(B.game.G.phase, 'title');
   assert.equal(A.game.G.phase, 'title');
   assert.match(A.game.G.lobby.text, /left/);
+});
+
+test('online: leaving before the first picture, double Escape, and no building while the rival is away', async () => {
+  const clock = makeClock(), A = computer(clock), B = computer(clock), [la, lb] = fakeLink();
+  const hook = (P) => ({ start: P.game.startOnline, message: P.game.onMessage, end: P.game.endWith });
+  A.Net.session(la, 'host', hook(A)); B.Net.session(lb, 'guest', hook(B));
+  B.game.G.lobby = { mode: 'join', state: 'connecting', code: 'ABCDE', text: '' };
+  await wait(5);
+
+  // The host sends one picture at once, even if its hidden tab never draws.
+  B.game.advance(1 / 60);
+  assert.equal(B.game.G.phase, 'build');
+  assert.equal(B.game.G.lobby, null);
+
+  const cursor = () => ({ ...A.game.G.players[0].cursor });
+  const was = cursor();
+  la.onmessage('{"k":"p","z":1}');
+  A.game.press('KeyA'); A.game.release('KeyA');
+  assert.deepEqual(cursor(), was);
+  la.onmessage('{"k":"p","z":0}');
+  A.game.press('KeyA'); A.game.release('KeyA');
+  assert.notDeepEqual(cursor(), was);
+
+  // No more pictures: the second Escape still gets the guest out.
+  B.game.press('Escape'); B.game.release('Escape');
+  assert.equal(B.game.G.phase, 'build');
+  B.game.press('Escape'); B.game.release('Escape');
+  assert.equal(B.game.G.phase, 'title');
+
+  // Cancelling in the moment between connecting and the first picture must leave a working title screen.
+  const C = computer(clock), [lc, ld] = fakeLink();
+  C.game.G.lobby = { mode: 'join', state: 'connecting', code: 'ABCDE', text: '' };
+  C.Net.session(ld, 'guest', hook(C));
+  lc.send('{"k":"ok"}');
+  await wait(5);
+  C.game.press('Escape'); C.game.release('Escape');
+  assert.deepEqual([C.game.G.lobby, C.game.G.net], [null, null]);
+  C.game.press('Space');
+  assert.equal(C.game.G.phase, 'build');
 });

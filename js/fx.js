@@ -15,7 +15,7 @@
   const team = (owner) => C.team[owner] || { main: C.yellow, dark: C.woodDark, light: C.cream };
 
   PP.createFX = function () {
-    let bits = [], words = [], smokeDebt = 0, trauma = 0, clock = 0, lastWord = -9;
+    let bits = [], words = [], smokeDebt = 0, trauma = 0, clock = 0, lastWord = -9, eggs = [];
     const shake = { x: 0, y: 0, a: 0 };
 
     function add(kind, x, y, o) {
@@ -31,8 +31,11 @@
     function word(text, x, y, size, color, force) {
       if (!force && clock - lastWord < WORD_GAP) return;
       lastWord = clock;
-      words = words.slice(-3);
-      words.push({ text, x, y: Math.max(y, 0.6) + 2.1 + size * 0.6, size: size * 0.75, color, t: 0, life: 0.55 + size * 0.25, a: rand(-0.22, 0.22) });
+      let top = Math.max(y, 0.6) + 2.1 + size * 0.6;
+      // Faces matter more than words: float above any egg this would cover.
+      for (const e of eggs) if (Math.abs(e.x - x) < 2.4 && top - e.y > -1.6) top = Math.max(top, e.y + 1.7 + size * 0.6);
+      words = words.filter((w) => Math.abs(w.x - x) > 3.6 || Math.abs(w.y - top) > 1.6).slice(-3); // no unreadable piles
+      words.push({ text, x, y: top, size: size * 0.75, color, t: 0, life: 0.55 + size * 0.25, a: rand(-0.22, 0.22) });
     }
     const kick = (v) => { trauma = Math.min(1, Math.max(trauma, v) + v * 0.15); };
     const dust = (n, x, y, speed) => burst('puff', n, x, Math.max(y, 0.12), speed, () => ({
@@ -102,7 +105,10 @@
           add('ring', x, y, { r: 1.5, life: 0.25 });
           burst('yolk', 24, x, y, 8, (i) => ({ vy: rand(0, 9), r: rand(0.07, 0.22), life: rand(2.4, 4), g: 15, color: i % 4 ? '#ffb52e' : '#fffdf2' }));
           burst('shell', 18, x, y, 9, () => ({ vy: rand(1, 9), r: rand(0.08, 0.19), life: rand(1.2, 2.4), g: 14, color: '#fff3dc' }));
-          stars(12, x, y, 9);
+          for (let i = 0; i < 12; i++) { // from around the egg, so the crack itself stays in view
+            const a = i * TAU / 12;
+            add('star', x + Math.cos(a) * 0.8, y + Math.sin(a) * 0.8, { vx: Math.cos(a) * 7, vy: Math.sin(a) * 7, spin: rand(-14, 14), r: rand(0.13, 0.26), life: rand(0.35, 0.65), drag: 2.5, color: C.yellow });
+          }
           word('CRACK!', x, y + 0.4, 1.3, C.yellow, true);
           break;
       }
@@ -130,6 +136,7 @@
 
     function update(dt, snap) {
       clock += dt;
+      if (snap && snap.eggs) eggs = snap.eggs;
       exhaust(dt, snap);
       let n = 0;
       for (const p of bits) {

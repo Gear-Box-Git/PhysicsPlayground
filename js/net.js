@@ -15,6 +15,8 @@
     MAX_MESSAGE: 65536,       // characters
     MAX_BACKLOG: 65536,       // bytes queued before pictures are skipped
     MAX_INPUTS: 240,          // messages a guest may send per second
+    MAX_PICTURES: 1500,       // messages a host may send per second; about 60 is normal, more after a hiccup
+    MAX_RATE: 1e6,            // characters either may send per second; about 50 000 is normal
     MAX_ENTS: 90,
     CODE_LENGTH: 5,
     CODE_LETTERS: 'ABCDEFGHJKLMNPQRSTUVWXYZ', // no I or O
@@ -227,7 +229,8 @@
   /** Wraps an open link { send(str, lossy), close(), onmessage, onclose }.
    *  cb = { admit() -> bool, start(session), message(m), end(text) } */
   function session(link, role, cb) {
-    let live = false, over = false, heard = now(), checked = now(), rivalHidden = false, budget = 0, budgetAt = 0;
+    let live = false, over = false, heard = now(), checked = now(), rivalHidden = false, budget = 0, budgetAt = 0, chars = 0;
+    const born = now(), most = role === 'host' ? N.MAX_INPUTS : N.MAX_PICTURES;
     const send = (m, lossy) => { if (!over) link.send(JSON.stringify(m), !!lossy); };
 
     function finish(text, linger) {
@@ -244,15 +247,14 @@
     link.onmessage = (str) => {
       if (over) return;
       const t = now();
-      if (role === 'host') { // a guest that floods us is cut off
-        if (t - budgetAt > 1) { budget = 0; budgetAt = t; }
-        if (++budget > N.MAX_INPUTS) return finish('Your rival sent too much data.');
-      }
+      if (t - budgetAt > 1) { budget = chars = 0; budgetAt = t; } // a rival that floods us is cut off
+      chars += (str && (str.length || str.byteLength)) || 0;
+      if (++budget > most || chars > N.MAX_RATE) return finish('Your rival sent too much data.');
       const m = parse(str);
       if (!m) return undefined;
       heard = t;
       if (m.k === 'bye') return finish('Your rival left the match.');
-      if (m.k === 'p') { rivalHidden = m.z === 1; return undefined; }
+      if (m.k === 'p') { if (m.z !== undefined) rivalHidden = m.z === 1; return undefined; }
       if (live) return cb.message(m);
       if (role === 'host') {
         if (m.k !== 'hi') return undefined;
@@ -277,7 +279,11 @@
       if (t - checked > 3) heard = Math.max(heard, t - N.AWAY_AFTER);
       checked = t;
       if (t - heard > N.LOST_AFTER) return finish(live ? 'The connection to your rival was lost.' : 'No answer from the other player.');
-      return ping();
+      // Someone who connects but never says hello must not keep the place taken.
+      if (!live && t - born > N.LOST_AFTER) return finish('No answer from the other player.');
+      ping();
+      // A second sign of life that never waits for a lost packet, so one hiccup doesn't freeze the match.
+      return send({ k: 'p' }, true);
     }, N.PING_EVERY * 1000);
     if (timer.unref) timer.unref();
     const bye = () => { send({ k: 'bye' }); };
@@ -371,16 +377,18 @@
 
   /** Over the internet. A public PeerJS server introduces the two browsers; the game itself goes directly between them. */
   function openPeer(mode, code, broker, cb) {
-    let peer = null, done = false, current = null, tries = 0, timer = null;
+    let peer = null, done = false, current = null, tries = 0, drops = 0, opened = false, timer = null;
     const pending = new Set();
     const stop = () => { done = true; clearTimeout(timer); };
     const destroy = () => setTimeout(() => { if (peer) peer.destroy(); }, 400);
     const fail = (text) => { if (!done) { stop(); destroy(); cb.end(text); } };
 
     function hostConn(conn) {
-      if (done || pending.size >= 4) { conn.close(); return; }
+      // The caller picks the encoding. Anything but plain text would be unpacked before our size checks.
+      if (done || pending.size >= 4 || conn.serialization !== 'raw') { conn.close(); return; }
       pending.add(conn);
       const giveUp = setTimeout(() => { pending.delete(conn); conn.close(); }, N.CONNECT_TIMEOUT * 1000);
+      conn.on('close', () => { clearTimeout(giveUp); pending.delete(conn); });
       conn.on('open', () => {
         clearTimeout(giveUp);
         if (done) { conn.close(); return; }
@@ -400,6 +408,7 @@
       peer.on('open', () => {
         if (done || current) return;
         clearTimeout(timer);
+        opened = true; drops = 0;
         if (mode === 'host') { cb.status('waiting', code); return; }
         timer = setTimeout(() => fail('Found the game but could not connect. Some networks block direct connections; try another network.'), N.CONNECT_TIMEOUT * 1000);
         const conn = peer.connect(N.PEER_PREFIX + code, { reliable: true, serialization: 'raw' });
@@ -416,6 +425,8 @@
       peer.on('error', (err) => {
         if (done || current) return;
         const type = err && err.type;
+        // A host already showing its code gets some tries to reconnect (see 'disconnected') before giving up.
+        if (mode === 'host' && opened && ['network', 'socket-error', 'socket-closed'].includes(type) && ++drops <= 8) return;
         if (type === 'unavailable-id' && ++tries < 5) { me.destroy(); listen(Peer); }
         else if (type === 'peer-unavailable') fail('No game found with the code ' + code + '.');
         else if (type === 'browser-incompatible') fail('This browser cannot play online. Try Chrome, Edge, Firefox or Safari.');

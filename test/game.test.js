@@ -6,6 +6,9 @@ require('../js/constants.js');
 require('../js/blueprint.js');
 const PP = globalThis.PP;
 const R = PP.RULES;
+require('../js/fx.js');
+const { createFX } = PP;
+delete PP.createFX; // the match tests run without effects
 
 let sims = [];
 let script = null; // (sim) => void, runs each armed clash step
@@ -71,7 +74,7 @@ test('build lasts 60 seconds, then a ready pause with wheels and damage off', ()
   assert.equal(G.sim.armed, false);
   until('clash');
   assert.ok(G.sim.drive && G.sim.armed);
-  const { machines } = G.sim.opts;
+  const machines = G.sim.opts.machines.slice().sort((a, b) => a.owner - b.owner); // build order is a coin toss
   assert.deepEqual(machines.map((m) => [m.owner, m.facing, Math.sign(m.x)]), [[0, 1, -1], [1, -1, 1]]);
 });
 
@@ -277,4 +280,52 @@ test('pause stops the clock; Escape pauses first, then quits', () => {
   assert.ok(G.paused && G.phase === 'build');
   tap('Escape');
   assert.ok(!G.paused && G.phase === 'title');
+});
+
+test('the result card can be paused, and one Escape there does not throw the match away', () => {
+  fresh();
+  finishBuilding();
+  script = crackAt(1, 1);
+  until('result');
+  tap('Escape');
+  assert.ok(G.paused && G.phase === 'result');
+  advance(10);
+  assert.equal(G.phase, 'result');
+  tap('KeyP');
+  until('rework');
+  assert.deepEqual(G.score, [1, 0]);
+});
+
+test('a test drive started in the last moment ends with building, and a held fire key does not fire the clash', () => {
+  fresh();
+  advance(R.BUILD_TIME - 0.05);
+  tap('KeyF');
+  press('Enter');
+  until('ready');
+  assert.deepEqual(G.players.map((p) => p.test), [null, null]);
+  until('clash');
+  advance(0.2);
+  assert.deepEqual(G.sim.fired, [false, false]);
+  release('Enter');
+  tap('Enter');
+  assert.deepEqual(G.sim.fired, [false, true]);
+});
+
+test('comic words never pile up and stay clear of eggs', () => {
+  const fx = createFX(), at = [];
+  const ctx = new Proxy({}, {
+    get: (o, k) => (k in o ? o[k] : k === 'measureText' ? () => ({ width: 200 }) : k === 'fillText' ? (s) => at.push([s, ...o.pos])
+      : k === 'createRadialGradient' ? () => ({ addColorStop() {} }) : k === 'translate' ? (x, y) => { o.pos = [x, y]; } : () => {}),
+    set: (o, k, v) => { o[k] = v; return true; }
+  });
+  const view = { ox: 800, oy: 790, ppu: 50 }, egg = { owner: 0, x: 0, y: 2.9 };
+  fx.update(1 / 60, { ents: [], eggs: [egg] });
+  fx.events([{ type: 'hit', strength: 1, x: 0.3, y: 0 }]); // a wheel thumping the ground under the egg
+  fx.draw(ctx, view);
+  assert.equal(at.length, 1);
+  assert.ok((view.oy - at[0][2]) / view.ppu > egg.y + 1.5, 'above the egg');
+  fx.events([{ type: 'eggLoose', owner: 0, x: 0, y: 2.9 }, { type: 'eggCrack', owner: 0, x: 0, y: 2.9 }]);
+  at.length = 0;
+  fx.draw(ctx, view);
+  assert.deepEqual(at.map((a) => a[0]), ['CRACK!']);
 });

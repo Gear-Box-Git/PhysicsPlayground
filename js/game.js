@@ -10,7 +10,7 @@
   const HOLD_TIME = 0.8;        // hold Space this long to finish building
   const HIT_WINDOW = 0.07;      // seconds either side of the winning hit at slowest speed
   const MSG_TIME = 1.6;
-  const LIVE = ['build', 'rework', 'ready', 'clash', 'aftermath', 'replay'];
+  const LIVE = ['build', 'rework', 'ready', 'clash', 'aftermath', 'replay', 'result']; // can be paused
 
   // Drawing, sound and online play are optional, so the rules also run in Node.
   const audio = {
@@ -136,10 +136,12 @@
   }
 
   function newClashSim() {
+    const machines = G.players.map((p) => ({
+      owner: p.owner, blueprint: BP.clone(p.blueprint), x: -facingOf(p.owner) * PH.SPAWN_X, facing: facingOf(p.owner)
+    }));
+    if (Math.random() < 0.5) machines.reverse(); // the solver slightly favours one; keep it a coin toss
     G.sim = PP.createSim({
-      machines: G.players.map((p) => ({
-        owner: p.owner, blueprint: BP.clone(p.blueprint), x: -facingOf(p.owner) * PH.SPAWN_X, facing: facingOf(p.owner)
-      })),
+      machines,
       halfW: PH.ARENA_HALF_W, dummy: false
     });
     G.sim.drive = false;
@@ -490,12 +492,15 @@
     if (on) audio.thrust(0);
   }
 
+  /** Online, the clock stands still while either player is away, so nobody may build or fire then. */
+  const frozen = () => !!G.net && (session.away || (typeof document !== 'undefined' && document.hidden));
+
   const MOVES = ['up', 'down', 'left', 'right'];
   const building = () => G.phase === 'build' || G.phase === 'rework';
 
   /** A player's key went down. id names the physical key, for repeat and release. */
   function act(player, action, id) {
-    if (G.paused) return;
+    if (G.paused || frozen()) return;
     const p = G.players[player], isMove = MOVES.includes(action);
     held.set(id, { player, dir: isMove ? action : null, next: REPEAT_DELAY });
     if (building()) {
@@ -606,6 +611,7 @@
   }
 
   function closeLobby() {
+    if (G.net) quit(); // connected, but the first picture isn't here yet
     if (connecting) connecting.leave();
     connecting = null;
     G.lobby = null;
@@ -651,7 +657,8 @@
     batches = [];
     playhead = null;
     shown = null;
-    if (host) { G.lobby = null; start(); }
+    askedPause = -9;
+    if (host) { G.lobby = null; start(); sendFrame(); } // at once, in case this tab is hidden and not drawing
     // The guest's lobby closes when the first picture arrives.
   }
 
@@ -720,6 +727,7 @@
   let frames = [];     // decoded pictures, oldest first
   let batches = [];    // decoded events waiting for their moment
   let playhead = null; // host time being drawn
+  let askedPause = -9; // when the guest last pressed Escape to pause
   let shown = null;    // { ep, fx } of the picture on screen
 
   function receiveFrame(f) {
@@ -734,7 +742,9 @@
   function guestKey(code) {
     if (code === 'KeyP') { if (G.paused || LIVE.includes(G.phase)) sendInput(G.paused ? 'resume' : 'pause', true); return; }
     if (code === 'Escape') {
-      if (!G.paused && LIVE.includes(G.phase)) sendInput('pause', true);
+      // The pause shows up a moment later. A second tap leaves even if it never does.
+      const t = PP.Net.now();
+      if (!G.paused && LIVE.includes(G.phase) && t - askedPause > 2) { askedPause = t; sendInput('pause', true); }
       else quit();
       return;
     }
@@ -757,12 +767,15 @@
     const k = b && b.ep === a.ep ? Math.max(0, Math.min(1, (playhead - a.h) / (b.h - a.h))) : 0;
     showFrame(a, b, k, newest);
 
+    let room = 400; // events per drawn frame; a tick has a handful, so only a flood or a long stall gets near
     while (batches.length && batches[0].h <= playhead) {
       const e = batches.shift();
       for (const g of e.q) {
         const fx = g.target < 0 ? G.fx : G.players[g.target].test && G.players[g.target].test.fx;
-        if (fx) fx.events(g.list);
-        if (g.rate > 0) audio.events(g.list, g.rate);
+        const list = g.list.slice(0, room);
+        room -= list.length;
+        if (fx) fx.events(list);
+        if (g.rate > 0) audio.events(list, g.rate);
       }
       e.ui.forEach((name) => audio.ui(name));
     }
@@ -799,6 +812,7 @@
     G.round = a.round;
     G.score = a.score;
     G.paused = now.paused;
+    if (G.paused) askedPause = -9;
     G.hold = now.hold;
     G.result = a.result;
     G.snap = b && b.ep === a.ep ? mix(a.snap, b.snap) : a.snap;

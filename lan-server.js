@@ -3,6 +3,7 @@
 /* LAN play: run `npm run lan` on one computer, open the printed address on both.
  * Serves the game's own files and passes messages between the two browsers. No dependencies. */
 const http = require('node:http');
+const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -10,13 +11,22 @@ const crypto = require('node:crypto');
 
 const LIMITS = {
   MESSAGE: 256 * 1024,   // bytes per message
+  FRAGMENTS: 1024,       // pieces per message
   CLIENTS: 32,
   PING_EVERY: 5000,      // ms
   SILENCE: 20000,        // ms without a sign of life before a browser is dropped
   BACKLOG: 128 * 1024    // bytes queued before pictures are skipped
 };
 const PAGE = /^\/(?:index\.html)?$/;
-const FILE = /^\/(?:js|vendor)\/[A-Za-z0-9][A-Za-z0-9._-]*\.js$/; // nothing else is ever served
+const FILE = /^\/(js|vendor)\/([A-Za-z0-9][A-Za-z0-9._-]*\.js)$/; // nothing else is ever served
+
+/** Is this Host header a name for a computer on the local network? A public name could be another
+ *  web site pointed at this computer (DNS rebinding), and then its Origin would match its Host. */
+function isLocalName(header) {
+  let name;
+  try { name = new URL('http://' + header).hostname; } catch (err) { return false; }
+  return net.isIPv4(name) || name[0] === '[' || !name.includes('.') || name === os.hostname().toLowerCase() || /\.(?:local|lan|home|internal|home\.arpa)$/.test(name);
+}
 const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 
 // ------------------------------------------------------------------ WebSocket framing (RFC 6455)
@@ -35,24 +45,32 @@ function encodeFrame(data, opcode) {
 /** Feed it bytes from a browser; it calls on.text(str), on.ping(buf), on.pong() and on.close(code). */
 function createParser(on) {
   let buf = Buffer.alloc(0), parts = [], size = 0, inside = false, dead = false;
+  let queue = [], have = 0, need = 2; // bytes are only joined up once there are enough to go on
   const stop = (code) => { dead = true; on.close(code); };
   return function feed(chunk) {
     if (dead) return;
-    buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+    queue.push(chunk); have += chunk.length;
+    if (have < need) return;
+    buf = queue.length > 1 ? Buffer.concat(queue) : chunk;
+    parse();
+    queue = dead || !buf.length ? [] : [buf]; have = dead ? 0 : buf.length;
+  };
+  function parse() {
+    need = 2;
     while (!dead && buf.length >= 2) {
       const fin = !!(buf[0] & 0x80), op = buf[0] & 15, masked = !!(buf[1] & 0x80);
       let n = buf[1] & 127, at = 2;
       if (buf[0] & 0x70 || !masked) return stop(1002);
       if (op >= 8 && (!fin || n > 125)) return stop(1002);
-      if (n === 126) { if (buf.length < 4) return; n = buf.readUInt16BE(2); at = 4; }
+      if (n === 126) { if (buf.length < 4) { need = 4; return; } n = buf.readUInt16BE(2); at = 4; }
       else if (n === 127) {
-        if (buf.length < 10) return;
+        if (buf.length < 10) { need = 10; return; }
         const big = buf.readBigUInt64BE(2);
         if (big > BigInt(LIMITS.MESSAGE)) return stop(1009);
         n = Number(big); at = 10;
       }
       if (n + (op < 8 ? size : 0) > LIMITS.MESSAGE) return stop(1009);
-      if (buf.length < at + 4 + n) return;
+      if (buf.length < at + 4 + n) { need = at + 4 + n; return; }
       const mask = buf.subarray(at, at + 4), body = Buffer.from(buf.subarray(at + 4, at + 4 + n));
       for (let i = 0; i < n; i++) body[i] ^= mask[i & 3];
       buf = buf.subarray(at + 4 + n);
@@ -61,6 +79,7 @@ function createParser(on) {
       if (op === 10) { on.pong(); continue; }
       if (op === 2) return stop(1003); // text only
       if (op !== (inside ? 0 : 1)) return stop(1002);
+      if (parts.length >= LIMITS.FRAGMENTS) return stop(1009); // empty pieces add no size but still cost memory
       parts.push(body); size += n; inside = !fin;
       if (fin) {
         const text = Buffer.concat(parts).toString('utf8');
@@ -68,7 +87,7 @@ function createParser(on) {
         on.text(text);
       }
     }
-  };
+  }
 }
 
 // ------------------------------------------------------------------ server
@@ -85,12 +104,17 @@ function createServer(root) {
       res.end(req.method === 'HEAD' ? undefined : body);
     };
     if (req.method !== 'GET' && req.method !== 'HEAD') return reply(405, 'text/plain', 'Not allowed');
-    if (url === '/lan') return reply(200, 'application/json', '{"game":"physics-playground"}');
-    const file = PAGE.test(url) ? 'index.html' : FILE.test(url) ? url.slice(1) : null;
-    if (!file) return reply(404, 'text/plain', 'Not found');
-    return fs.readFile(path.join(root, file), (err, data) => {
-      if (err) return reply(404, 'text/plain', 'Not found');
-      return reply(200, file.endsWith('.html') ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8', data);
+    if (url === '/lan' && isLocalName(req.headers.host)) return reply(200, 'application/json', '{"game":"physics-playground"}');
+    const page = PAGE.test(url), m = page ? ['', '', 'index.html'] : FILE.exec(url);
+    if (!m) return reply(404, 'text/plain', 'Not found');
+    // Looked up in the folder listing first, so links and Windows device names (con.js) are never opened.
+    const dir = path.join(root, m[1]);
+    return fs.readdir(dir, { withFileTypes: true }, (gone, list) => {
+      if (gone || !list.some((f) => f.name === m[2] && f.isFile())) return reply(404, 'text/plain', 'Not found');
+      return fs.readFile(path.join(dir, m[2]), (err, data) => {
+        if (err) return reply(404, 'text/plain', 'Not found');
+        return reply(200, page ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8', data);
+      });
     });
   });
 
@@ -123,8 +147,9 @@ function createServer(root) {
     const key = req.headers['sec-websocket-key'];
     let sameSite = false; // other web pages must not be able to reach into the game
     try { sameSite = new URL(req.headers.origin).host === req.headers.host; } catch (err) { /* no origin */ }
-    if (req.url.split('?')[0] !== '/play' || !sameSite || req.headers['sec-websocket-version'] !== '13' || !/^[A-Za-z0-9+/]{22}==$/.test(key || '')) {
+    if (req.url.split('?')[0] !== '/play' || !sameSite || !isLocalName(req.headers.host) || req.headers['sec-websocket-version'] !== '13' || !/^[A-Za-z0-9+/]{22}==$/.test(key || '')) {
       socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      setTimeout(() => socket.destroy(), 500).unref(); // even if the other side never hangs up
       return;
     }
     const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
@@ -136,7 +161,7 @@ function createServer(root) {
     clients.add(c);
     const feed = createParser({
       text: (t) => relay(c, t),
-      ping: (b) => { if (!socket.destroyed) socket.write(encodeFrame(b, 10)); },
+      ping: (b) => { if (!socket.destroyed && socket.writableLength < LIMITS.BACKLOG) socket.write(encodeFrame(b, 10)); },
       pong: () => {},
       close: (code) => leave(c, code)
     });

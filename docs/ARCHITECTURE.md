@@ -67,7 +67,7 @@ The host runs the whole game and is always red. The guest is always blue: it sen
 | `s` | host | may be dropped | a complete picture, about 30 per second: phase, timers, players, snapshots, replay camera |
 | `e` | host | reliable | sim events and interface sounds, each sent once |
 | `i` | guest | reliable | `{ a: action, d: 1 or 0 }`; the host always applies it to player 2 |
-| `p`, `bye` | both | reliable | ping (says if the tab is hidden) and leaving |
+| `p`, `bye` | both | reliable | ping (says if the tab is hidden) and leaving; a second `p` without that goes on the channel that may drop |
 
 - The guest draws `N.DELAY` seconds behind and blends between two pictures only when their `ep` (phase counter) matches. `f` tells it when to start fresh effects. Cursors and parts come from the newest picture so building feels quick.
 - **A new snapshot field needs adding to `packEnt` / `readEnt`** (or the egg versions), otherwise online guests never see it.
@@ -75,4 +75,4 @@ The host runs the whole game and is always red. The guest is always blue: it sen
 - Online, both key sets control your own machine, and finishing the build early or skipping a replay takes both players.
 - 1.5 s of silence, or a hidden tab, freezes the match and shows "Rival is away". 8 s of silence ends it.
 - **Internet:** `vendor/peerjs.min.js`, loaded only when needed. The public server `0.peerjs.com` introduces the browsers, then they talk directly over WebRTC. Use `?broker=host:port/path` for your own PeerServer, and `?join=CODE` as an invite link.
-- **LAN:** `npm run lan` (Node 18 or newer, nothing to install) serves the game and relays messages over a WebSocket. The first player to press L hosts; the second joins them. It serves only `index.html`, `js/*.js` and `vendor/*.js`.
+- **LAN:** `npm run lan` (Node 18 or newer, nothing to install) serves the game and relays messages over a WebSocket. The first player to press L hosts; the second joins them. It serves only `index.html`, `js/*.js` and `vendor/*.js`, and play works only from an IP address or a local name (`localhost`, `my-pc`, `my-pc.local`), so other web sites can't reach it.
