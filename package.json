@@ -1,0 +1,10 @@
+{
+  "name": "physics-playground",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A 1v1 contraption-building game: one keyboard, LAN or internet. Open index.html to play.",
+  "scripts": {
+    "lan": "node lan-server.js",
+    "test": "node --test \"test/*.test.js\""
+  }
+}
