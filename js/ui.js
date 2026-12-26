@@ -780,7 +780,10 @@
       const words = L.state === 'waiting' ? 'Waiting for the other computer to press L'
         : L.state === 'joining' ? 'Found your rival. Starting...' : L.mode === 'join' ? 'Looking for game ' + L.code + '...' : 'Connecting...';
       text(ctx, words, W / 2, 400, 34, { max: 800 });
-      waitingDots(ctx, W / 2, 500, t);
+      waitingDots(ctx, W / 2, 485, t);
+      if (L.mode === 'lan' && L.state === 'waiting' && G.lan && G.lan.address) {
+        text(ctx, 'No app over there? Open http://' + G.lan.address + ' in a browser.', W / 2, 550, 24, { color: MUTED, weight: 700, max: 800 });
+      }
     }
     text(ctx, both, W / 2, 598, 20, { color: MUTED, weight: 700, max: 800 });
     keyLine(ctx, ['@Escape', 'Cancel'], W / 2, 645, 22);

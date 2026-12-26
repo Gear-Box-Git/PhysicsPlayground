@@ -584,7 +584,7 @@
 
   // ---------------------------------------------------------------- online: menu
 
-  const LAN_HELP = 'Run "npm run lan" in the game folder on one computer, then open the address it prints on both.';
+  const LAN_HELP = 'Start Physics Playground from PhysicsPlayground.exe on both computers, then press L on each.';
   let connecting = null;  // the attempt in progress, from net.js
   let broker = '';        // optional own matchmaking server, from the page address
 
@@ -949,7 +949,7 @@
       broker = q.get('broker') || '';
       const code = PP.Net.cleanCode(q.get('join') || '');
       if (code) openLobby('join', code);
-      PP.Net.probeLan().then((yes) => { G.lan = yes; });
+      PP.Net.probeLan().then((lan) => { G.lan = lan; });
     }
   }
 

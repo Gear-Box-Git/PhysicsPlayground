@@ -76,3 +76,9 @@ The host runs the whole game and is always red. The guest is always blue: it sen
 - 1.5 s of silence, or a hidden tab, freezes the match and shows "Rival is away". 8 s of silence ends it.
 - **Internet:** `vendor/peerjs.min.js`, loaded only when needed. The public server `0.peerjs.com` introduces the browsers, then they talk directly over WebRTC. Use `?broker=host:port/path` for your own PeerServer, and `?join=CODE` as an invite link.
 - **LAN:** `npm run lan` (Node 18 or newer, nothing to install) serves the game and relays messages over a WebSocket. The first player to press L hosts; the second joins them. It serves only `index.html`, `js/*.js` and `vendor/*.js`, and play works only from an IP address or a local name (`localhost`, `my-pc`, `my-pc.local`), so other web sites can't reach it.
+
+## The Windows app and finding each other on a LAN
+- `app.js` runs `lan-server.js` with the game's files packed inside the exe, then opens `http://localhost:<port>` in an Edge (or Chrome) app window with its own profile. Closing that window stops the exe. `tools/build-exe.js` packs it into the official Windows Node.js build.
+- `lan-find.js`: a copy with a waiting player asks "anyone waiting?" by UDP broadcast on port 47810, and copies with a waiting player answer with their game port.
+- The copy with the larger random id then connects to `/play?join=<id>` on the other and passes its browser's WebSocket bytes straight through. If that fails (a firewall, say), the other copy tries the opposite way. The page doesn't notice any of this: it only sees `!host`, `!guest`, `!open` as usual, though `!guest` can now follow `!host`.
+- `test/exe.smoke.js` checks the built exe on a real Windows machine, through `.github/workflows/windows.yml`.

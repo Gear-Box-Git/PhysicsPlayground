@@ -441,9 +441,15 @@
   }
 
   /** Is this page being served by lan-server.js? */
+  /** What serves this page: { address } if it can do LAN play, else null. */
   function probeLan() {
-    if (typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return Promise.resolve(false);
-    return fetch(N.LAN_PROBE, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((j) => !!(j && j.game === 'physics-playground')).catch(() => false);
+    if (typeof location === 'undefined' || !/^https?:$/.test(location.protocol)) return Promise.resolve(null);
+    return fetch(N.LAN_PROBE, { cache: 'no-store' }).then((r) => (r.ok ? r.json() : null)).then((j) => {
+      if (!j || j.game !== 'physics-playground') return null;
+      const list = Array.isArray(j.addresses) ? j.addresses.filter((a) => /^[\d.]{7,15}:\d{1,5}$/.test(a)) : [];
+      const home = list.find((a) => a.startsWith('192.168.')) || list[0]; // skip virtual adapters where we can
+      return { address: list.includes(location.host) ? location.host : home || '' };
+    }).catch(() => null);
   }
 
   PP.Net = {
