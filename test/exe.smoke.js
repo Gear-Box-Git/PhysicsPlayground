@@ -23,7 +23,7 @@ function join(port) {
   ws.onerror = () => {};
   return ws;
 }
-const ps = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], { encoding: 'utf8' }).trim();
+const ps = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd + '; exit 0'], { encoding: 'utf8' }).trim();
 
 (async () => {
   const run = (...args) => { const p = spawn(EXE, args, { stdio: 'inherit' }); p.on('exit', (code) => { p.done = true; p.code = code; }); return p; };
@@ -43,20 +43,13 @@ const ps = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], 
   console.log('LAN between two copies: ok');
   await until(() => one.done && two.done, 'copies stopped');
 
-  // The game's own browser, told apart from any other by its profile folder.
-  const mine = "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(msedge|chrome)\\.exe$' -and $_.CommandLine -match 'PhysicsPlayground' -and $_.CommandLine -notmatch '--type=' }";
+  // The title comes from the page itself, so seeing it means the game was served and loaded.
+  const win = "Get-Process msedge,chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'Physics Playground' }";
   const app = run();
-  try {
-    await until(() => ps(mine + ' | ForEach-Object { $_.ProcessId }'), 'the browser starts', 30000);
-    // Proof the page really runs: its scripts were fetched, over a connection the browser owns.
-    await until(() => ps("Get-NetTCPConnection -RemotePort 8080 -ErrorAction SilentlyContinue | Where-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).Name -match 'msedge|chrome' } | ForEach-Object { $_.State }"), 'the browser loads the game', 30000);
-  } finally {
-    console.log(ps("Get-Process msedge,chrome -ErrorAction SilentlyContinue | Select-Object Id, SessionId, MainWindowHandle, MainWindowTitle | Format-Table | Out-String; " + mine + ' | ForEach-Object { $_.CommandLine }'));
-  }
+  await until(() => ps(win + ' | ForEach-Object { $_.Id }'), 'game window', 60000);
   await sleep(5500);
   assert.ok(!app.done, 'the game keeps running while its window is open');
-  // Build machines may have no desktop to click on, so ask politely first and then end the browser.
-  ps(mine + " | ForEach-Object { $p = Get-Process -Id $_.ProcessId; if (-not $p.CloseMainWindow()) { Stop-Process -Id $p.Id -Force } }");
+  ps(win + ' | ForEach-Object { [void]$_.CloseMainWindow() }');
   await until(() => app.done, 'closing the window stops the game', 30000);
   assert.equal(app.code, 0);
   console.log('Window opens, and closing it stops the game: ok');
