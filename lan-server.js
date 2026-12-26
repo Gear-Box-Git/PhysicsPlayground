@@ -1,13 +1,15 @@
 #!/usr/bin/env node
 'use strict';
-/* LAN play: run `npm run lan` on one computer, open the printed address on both.
- * Serves the game's own files and passes messages between the two browsers. No dependencies. */
+/* LAN play: serves the game's own files and passes messages between two browsers. No dependencies.
+ * The Windows app runs this too. Copies on different computers find each other (lan-find.js), and
+ * the one that joins passes its browser's connection straight through to the one that hosts. */
 const http = require('node:http');
 const net = require('node:net');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { createFinder } = require('./lan-find.js');
 
 const LIMITS = {
   MESSAGE: 256 * 1024,   // bytes per message
@@ -15,7 +17,9 @@ const LIMITS = {
   CLIENTS: 32,
   PING_EVERY: 5000,      // ms
   SILENCE: 20000,        // ms without a sign of life before a browser is dropped
-  BACKLOG: 128 * 1024    // bytes queued before pictures are skipped
+  BACKLOG: 128 * 1024,   // bytes queued before pictures are skipped
+  DIAL: 1500,            // ms to reach another copy of the game
+  DIAL_AGAIN: 4000       // ms before trying again after that failed
 };
 const PAGE = /^\/(?:index\.html)?$/;
 const FILE = /^\/(js|vendor)\/([A-Za-z0-9][A-Za-z0-9._-]*\.js)$/; // nothing else is ever served
@@ -92,8 +96,11 @@ function createParser(on) {
 
 // ------------------------------------------------------------------ server
 
-function createServer(root) {
+/** root: the game's folder. files: a Map of path -> Buffer to serve instead (inside the Windows app). */
+function createServer(root, files) {
   root = root || __dirname;
+  const id = crypto.randomBytes(8).toString('hex');
+  let dial = null, dialAfter = 0; // an attempt to join a player waiting on another computer
   const clients = new Set();
   let waiting = null; // a host with no rival yet
 
@@ -104,23 +111,29 @@ function createServer(root) {
       res.end(req.method === 'HEAD' ? undefined : body);
     };
     if (req.method !== 'GET' && req.method !== 'HEAD') return reply(405, 'text/plain', 'Not allowed');
-    if (url === '/lan' && isLocalName(req.headers.host)) return reply(200, 'application/json', '{"game":"physics-playground"}');
+    if (url === '/lan' && isLocalName(req.headers.host)) return reply(200, 'application/json', JSON.stringify({ game: 'physics-playground', addresses: addresses().map((a) => a + ':' + server.address().port) }));
     const page = PAGE.test(url), m = page ? ['', '', 'index.html'] : FILE.exec(url);
     if (!m) return reply(404, 'text/plain', 'Not found');
+    const send = (data) => reply(200, page ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8', data);
+    if (files) {
+      const data = files.get((m[1] ? m[1] + '/' : '') + m[2]);
+      return data ? send(data) : reply(404, 'text/plain', 'Not found');
+    }
     // Looked up in the folder listing first, so links and Windows device names (con.js) are never opened.
     const dir = path.join(root, m[1]);
     return fs.readdir(dir, { withFileTypes: true }, (gone, list) => {
       if (gone || !list.some((f) => f.name === m[2] && f.isFile())) return reply(404, 'text/plain', 'Not found');
       return fs.readFile(path.join(dir, m[2]), (err, data) => {
         if (err) return reply(404, 'text/plain', 'Not found');
-        return reply(200, page ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8', data);
+        return send(data);
       });
     });
   });
 
   function leave(c, code) {
     if (!clients.delete(c)) return;
-    if (waiting === c) waiting = null;
+    if (waiting === c) { waiting = null; hangUp(); }
+    if (c.tunnel) c.tunnel.destroy();
     if (!c.socket.destroyed) {
       const why = Buffer.alloc(2);
       why.writeUInt16BE(code || 1000);
@@ -142,6 +155,42 @@ function createServer(root) {
     say(c.rival, text);
   }
 
+  function hangUp() {
+    if (dial) { const d = dial; dial = null; d.destroy(); }
+  }
+
+  /** Another copy of the game has a player waiting too: connect our waiting browser to it. */
+  function join(there) {
+    // Both sides hear of each other, so the larger id calls. The other calls only if that isn't working.
+    if (!waiting || dial || Date.now() < dialAfter || (id < there.id && Date.now() - waiting.since < LIMITS.DIAL * 2)) return;
+    const c = waiting, at = there.host + ':' + there.port;
+    const far = dial = net.connect(there.port, there.host);
+    let got = Buffer.alloc(0);
+    far.setNoDelay(true);
+    const giveUp = setTimeout(() => far.destroy(), LIMITS.DIAL);
+    far.on('error', () => {});
+    far.on('connect', () => far.write('GET /play?join=' + id + ' HTTP/1.1\r\nHost: ' + at + '\r\nOrigin: http://' + at + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: ' + crypto.randomBytes(16).toString('base64') + '\r\n\r\n'));
+    const reading = (d) => {
+      got = Buffer.concat([got, d]);
+      const end = got.indexOf('\r\n\r\n');
+      if (end < 0) { if (got.length > 4096) far.destroy(); return; }
+      if (!got.toString('latin1', 0, end).startsWith('HTTP/1.1 101') || waiting !== c || dial !== far) { far.destroy(); return; }
+      // From here on both ends speak WebSocket, so the bytes pass through untouched.
+      far.off('data', reading);
+      clearTimeout(giveUp);
+      dial = null; waiting = null;
+      c.tunnel = far;
+      c.socket.write(got.subarray(end + 4));
+      far.pipe(c.socket);
+    };
+    far.on('data', reading);
+    far.on('close', () => {
+      clearTimeout(giveUp);
+      if (dial === far) { dial = null; dialAfter = Date.now() + LIMITS.DIAL_AGAIN; }
+      if (c.tunnel === far) leave(c);
+    });
+  }
+
   server.on('upgrade', (req, socket, head) => {
     socket.on('error', () => {});
     const key = req.headers['sec-websocket-key'];
@@ -152,12 +201,19 @@ function createServer(root) {
       setTimeout(() => socket.destroy(), 500).unref(); // even if the other side never hangs up
       return;
     }
+    const from = (/^\/play\?join=([0-9a-f]{16})$/.exec(req.url) || [])[1];
+    // A copy on another computer may only join a player who is waiting. If both call at once, the larger id wins.
+    if (from && (!waiting || (dial && id > from))) {
+      socket.end('HTTP/1.1 409 Conflict\r\nConnection: close\r\n\r\n');
+      setTimeout(() => socket.destroy(), 500).unref();
+      return;
+    }
     const accept = crypto.createHash('sha1').update(key + WS_GUID).digest('base64');
     socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
     socket.setNoDelay(true);
     socket.setTimeout(0);
 
-    const c = { socket, rival: null, seen: Date.now() };
+    const c = { socket, rival: null, tunnel: null, since: Date.now(), seen: Date.now() };
     clients.add(c);
     const feed = createParser({
       text: (t) => relay(c, t),
@@ -165,7 +221,7 @@ function createServer(root) {
       pong: () => {},
       close: (code) => leave(c, code)
     });
-    socket.on('data', (d) => { c.seen = Date.now(); feed(d); });
+    socket.on('data', (d) => { c.seen = Date.now(); if (c.tunnel) c.tunnel.write(d); else feed(d); });
     socket.on('close', () => leave(c));
     socket.on('end', () => leave(c));
 
@@ -173,20 +229,25 @@ function createServer(root) {
     if (waiting) {
       const host = waiting;
       waiting = null;
+      hangUp();
       host.rival = c; c.rival = host;
       say(c, '!guest'); say(c, '!open'); say(host, '!open');
-    } else { waiting = c; say(c, '!host'); }
+    } else { waiting = c; say(c, '!host'); if (finder) finder.ask(); }
     if (head && head.length) feed(head);
   });
 
   const pinger = setInterval(() => {
     for (const c of [...clients]) {
+      if (c.tunnel) continue; // the hosting computer keeps watch
       if (Date.now() - c.seen > LIMITS.SILENCE) { c.socket.destroy(); leave(c); }
       else if (!c.socket.destroyed) c.socket.write(encodeFrame('', 9));
     }
   }, LIMITS.PING_EVERY);
   pinger.unref();
-  server.on('close', () => clearInterval(pinger));
+  let finder = null;
+  /** Start looking for other copies on the network. Call once the server is listening. */
+  server.find = () => { finder = finder || createFinder(id, server.address().port, { waiting: () => !!waiting, found: join }); };
+  server.on('close', () => { clearInterval(pinger); hangUp(); if (finder) finder.close(); });
   server.stop = () => { for (const c of [...clients]) c.socket.destroy(); server.close(); server.closeAllConnections(); };
   return server;
 }
@@ -195,16 +256,21 @@ function addresses() {
   return Object.values(os.networkInterfaces()).flat().filter((a) => a && a.family === 'IPv4' && !a.internal).map((a) => a.address);
 }
 
-function main() {
-  const asked = Number(process.argv[2] || process.env.PORT || 0);
+/** Listen on the asked port, or the first free one from 8080. ready(port, server) runs once it is up. */
+function run(asked, files, ready) {
   let port = asked || 8080;
-  const server = createServer();
+  const server = createServer(null, files);
   server.on('error', (err) => {
-    if (err.code === 'EADDRINUSE' && !asked && port < 8090) { server.listen(++port); return; }
+    if (err.code === 'EADDRINUSE' && !asked && port < 8099) { server.listen(++port); return; }
     console.error(err.code === 'EADDRINUSE' ? 'Port ' + port + ' is busy. Try: npm run lan -- 9000' : err.message);
-    process.exit(1);
+    process.exitCode = 1;
   });
-  server.on('listening', () => {
+  server.on('listening', () => { server.find(); ready(port, server); });
+  server.listen(port);
+}
+
+function main() {
+  run(Number(process.argv[2] || process.env.PORT || 0), null, (port) => {
     console.log('\nPhysics Playground is ready for LAN play.');
     console.log('Open this address on both computers, then press L on each:\n');
     for (const a of addresses()) console.log('   http://' + a + ':' + port);
@@ -212,8 +278,7 @@ function main() {
     console.log('\nIf the other computer cannot connect, allow Node.js through this computer\'s firewall.');
     console.log('Press Ctrl+C to stop.\n');
   });
-  server.listen(port);
 }
 
-module.exports = { createServer, createParser, encodeFrame, LIMITS };
+module.exports = { createServer, createParser, encodeFrame, addresses, run, LIMITS };
 if (require.main === module) main();

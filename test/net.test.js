@@ -473,3 +473,43 @@ test('online: leaving before the first picture, double Escape, and no building w
   C.game.press('Space');
   assert.equal(C.game.G.phase, 'build');
 });
+
+test('LAN: copies of the game on different ports find each other and share one match', async (t) => {
+  const ports = [];
+  for (let i = 0; i < 2; i++) {
+    const server = createServer();
+    await new Promise((r) => server.listen(0, r));
+    t.after(() => server.stop());
+    server.find();
+    ports.push(server.address().port);
+  }
+  await wait(200);
+  const [a, b] = ports.map(join); // both at once: exactly one must end up hosting
+  await eventually(() => a.got.includes('!open') && b.got.includes('!open'), 'found each other');
+  assert.equal([a, b].filter((w) => w.got.includes('!guest')).length, 1);
+  a.send('{"k":"x"}'); b.send('{"k":"' + 'y'.repeat(20000) + '"}');
+  await eventually(() => b.got.includes('{"k":"x"}') && a.got.some((m) => m.length > 20000), 'passed both ways');
+  a.close();
+  await eventually(() => b.got.includes('!gone') || b.gone, 'the other side is told');
+});
+
+test('LAN: another copy cannot join when nobody is waiting', async (t) => {
+  const port = await lan(t);
+  const s = net.connect(port, '127.0.0.1');
+  s.on('error', () => {});
+  let got = '';
+  s.on('data', (d) => { got += d; });
+  s.write('GET /play?join=0123456789abcdef HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nOrigin: http://127.0.0.1:' + port + '\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n');
+  await eventually(() => got, 'answer');
+  assert.match(got, /^HTTP\/1.1 409/);
+});
+
+test('LAN: junk on the discovery port is ignored', () => {
+  const { parse } = require('../lan-find.js');
+  const ok = { game: 'physics-playground', id: '0123456789abcdef' };
+  assert.ok(parse(Buffer.from(JSON.stringify({ ...ok, ask: 1 }))));
+  assert.ok(parse(Buffer.from(JSON.stringify({ ...ok, port: 8080 }))));
+  for (const m of ['', 'null', '{', JSON.stringify(ok), JSON.stringify({ ...ok, port: 99999 }), JSON.stringify({ ...ok, port: '80' }), JSON.stringify({ ...ok, id: 'x\r\n', ask: 1 }), 'x'.repeat(300)]) {
+    assert.equal(parse(Buffer.from(m)), null, m);
+  }
+});

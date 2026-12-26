@@ -18,7 +18,7 @@ Space holds to finish building early, or skips a replay. P pauses, M mutes, Esc 
 
 **Over the internet:** both players open the game. One presses O and shares the room code; the other presses J and types it. The browsers connect to each other directly. The free public PeerJS server introduces them, so you need no account. Some strict networks block direct connections. `?broker=host:port/path` uses your own PeerJS server instead.
 
-**On a local network:** on one computer with [Node.js](https://nodejs.org) installed, run `npm run lan`. Open the address it prints on both computers and press L on each. This doesn't use the internet.
+**On a local network:** start `PhysicsPlayground.exe` on both Windows computers and press L on each. The copies find each other, with nothing to type or install. If Windows asks about its firewall, choose Allow. If only one computer has the app, open the address it shows in a browser on the other one. On Mac or Linux, `npm run lan` does the same job with [Node.js](https://nodejs.org). None of this uses the internet.
 
 Online, each player can use either set of keys. The host is red and the guest is blue.
 
@@ -31,3 +31,5 @@ Online, each player can use either set of keys. The host is red and the guest is
 ## Tinker
 
 Physics and rules values are in [js/constants.js](js/constants.js). How the code fits together is in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Run the tests with `npm test`.
+
+`npm run build:exe` builds `dist/PhysicsPlayground.exe` on any system. The exe is Node.js with the game packed inside, and it opens the game in an Edge window.
