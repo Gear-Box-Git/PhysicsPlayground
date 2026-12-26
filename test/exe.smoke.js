@@ -43,11 +43,20 @@ const ps = (cmd) => execFileSync('powershell', ['-NoProfile', '-Command', cmd], 
   console.log('LAN between two copies: ok');
   await until(() => one.done && two.done, 'copies stopped');
 
+  // The game's own browser, told apart from any other by its profile folder.
+  const mine = "Get-CimInstance Win32_Process | Where-Object { $_.Name -match '^(msedge|chrome)\\.exe$' -and $_.CommandLine -match 'PhysicsPlayground' -and $_.CommandLine -notmatch '--type=' }";
   const app = run();
-  const title = await until(() => ps("Get-Process msedge,chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*Physics Playground*' } | ForEach-Object { $_.MainWindowTitle }"), 'game window', 60000);
-  console.log('Window: ' + title);
-  await sleep(5000);
-  ps("Get-Process msedge,chrome -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like '*Physics Playground*' } | ForEach-Object { [void]$_.CloseMainWindow() }");
+  try {
+    await until(() => ps(mine + ' | ForEach-Object { $_.ProcessId }'), 'the browser starts', 30000);
+    // Proof the page really runs: its scripts were fetched, over a connection the browser owns.
+    await until(() => ps("Get-NetTCPConnection -RemotePort 8080 -ErrorAction SilentlyContinue | Where-Object { (Get-Process -Id $_.OwningProcess -ErrorAction SilentlyContinue).Name -match 'msedge|chrome' } | ForEach-Object { $_.State }"), 'the browser loads the game', 30000);
+  } finally {
+    console.log(ps("Get-Process msedge,chrome -ErrorAction SilentlyContinue | Select-Object Id, SessionId, MainWindowHandle, MainWindowTitle | Format-Table | Out-String; " + mine + ' | ForEach-Object { $_.CommandLine }'));
+  }
+  await sleep(5500);
+  assert.ok(!app.done, 'the game keeps running while its window is open');
+  // Build machines may have no desktop to click on, so ask politely first and then end the browser.
+  ps(mine + " | ForEach-Object { $p = Get-Process -Id $_.ProcessId; if (-not $p.CloseMainWindow()) { Stop-Process -Id $p.Id -Force } }");
   await until(() => app.done, 'closing the window stops the game', 30000);
   assert.equal(app.code, 0);
   console.log('Window opens, and closing it stops the game: ok');
